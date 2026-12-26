@@ -1,26 +1,31 @@
 package com.example.adblock;
- 
+
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
- 
+
 import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
- 
+import java.util.concurrent.atomic.AtomicInteger;
+
 public class AdVpnService extends VpnService {
- 
+
     private static final String FAKE_DNS = "10.111.0.1";
     private static final String REAL_DNS = "1.1.1.1";
- 
+
+    // حالة الحماية وعدد المحجوبات، تقراها الواجهة
+    static volatile boolean active;
+    static final AtomicInteger count = new AtomicInteger();
+
     private final Set<String> blocked = new HashSet<>();
     private volatile boolean running;
     private Thread worker;
- 
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && "STOP".equals(intent.getAction())) {
@@ -35,19 +40,19 @@ public class AdVpnService extends VpnService {
         }
         return START_STICKY;
     }
- 
+
     @Override
     public void onDestroy() {
         running = false;
         super.onDestroy();
     }
- 
+
     @Override
     public void onRevoke() {
         running = false;
         stopSelf();
     }
- 
+
     private void loadList() throws IOException {
         if (!blocked.isEmpty()) return;
         try (BufferedReader in = new BufferedReader(
@@ -61,7 +66,7 @@ public class AdVpnService extends VpnService {
             }
         }
     }
- 
+
     private void runVpn() {
         ExecutorService pool = Executors.newFixedThreadPool(16);
         try {
@@ -72,17 +77,18 @@ public class AdVpnService extends VpnService {
                     .addDnsServer(FAKE_DNS)
                     .addRoute(FAKE_DNS, 32)          // بس طلبات DNS تمر بالتطبيق
                     .allowFamily(OsConstants.AF_INET6);
- 
+
             try (ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null) return;
+                active = true;
                 FileInputStream in = new FileInputStream(tun.getFileDescriptor());
                 FileOutputStream out = new FileOutputStream(tun.getFileDescriptor());
                 byte[] buffer = new byte[32767];
- 
+
                 StructPollfd fd = new StructPollfd();
                 fd.fd = tun.getFileDescriptor();
                 fd.events = (short) OsConstants.POLLIN;
- 
+
                 while (running) {
                     if (Os.poll(new StructPollfd[]{fd}, 500) <= 0) continue;
                     int length = in.read(buffer);
@@ -96,20 +102,21 @@ public class AdVpnService extends VpnService {
             android.util.Log.e("AdBlock", "VPN error", e);
         } finally {
             running = false;
+            active = false;
             pool.shutdownNow();
             stopSelf();
         }
     }
- 
+
     private void handle(byte[] p, FileOutputStream out) {
         try {
             if (p.length < 28 || (p[0] >> 4) != 4 || p[9] != 17) return;   // IPv4 + UDP
             int ip = (p[0] & 0x0F) * 4;
             if (read16(p, ip + 2) != 53) return;
- 
+
             byte[] query = Arrays.copyOfRange(p, ip + 8, p.length);
             if (query.length < 12) return;
- 
+
             // قراءة اسم الموقع من الطلب
             StringBuilder name = new StringBuilder();
             int pos = 12;
@@ -122,11 +129,15 @@ public class AdVpnService extends VpnService {
             }
             int end = pos + 5;   // صفر النهاية + النوع + الصنف
             if (end > query.length) return;
- 
-            byte[] answer = isBlocked(name.toString().toLowerCase(Locale.ROOT))
-                    ? notFound(query, end)
-                    : forward(query);
- 
+
+            byte[] answer;
+            if (isBlocked(name.toString().toLowerCase(Locale.ROOT))) {
+                count.incrementAndGet();
+                answer = notFound(query, end);
+            } else {
+                answer = forward(query);
+            }
+
             byte[] reply = wrap(p, ip, answer);
             synchronized (out) {
                 out.write(reply);
@@ -135,7 +146,7 @@ public class AdVpnService extends VpnService {
             // إذا فشل طلب، التطبيق صاحب الطلب يعيد المحاولة
         }
     }
- 
+
     private boolean isBlocked(String host) {
         while (true) {
             if (blocked.contains(host)) return true;
@@ -144,7 +155,7 @@ public class AdVpnService extends VpnService {
             host = host.substring(dot + 1);
         }
     }
- 
+
     private byte[] notFound(byte[] query, int end) {
         byte[] r = Arrays.copyOf(query, end);
         r[2] = (byte) 0x81;
@@ -155,7 +166,7 @@ public class AdVpnService extends VpnService {
         write16(r, 10, 0);
         return r;
     }
- 
+
     private byte[] forward(byte[] query) throws IOException {
         try (DatagramSocket socket = new DatagramSocket()) {
             protect(socket);                      // حتى ما يرجع الطلب للـ VPN
@@ -168,7 +179,7 @@ public class AdVpnService extends VpnService {
             return Arrays.copyOf(buffer, response.getLength());
         }
     }
- 
+
     // تغليف الرد بترويسة IP و UDP
     private byte[] wrap(byte[] req, int ip, byte[] dns) {
         byte[] r = new byte[28 + dns.length];
@@ -178,26 +189,25 @@ public class AdVpnService extends VpnService {
         r[9] = 17;
         System.arraycopy(req, 16, r, 12, 4);      // تبديل المصدر والهدف
         System.arraycopy(req, 12, r, 16, 4);
- 
+
         int sum = 0;
         for (int i = 0; i < 20; i += 2) sum += read16(r, i);
         while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
         write16(r, 10, ~sum);
- 
+
         write16(r, 20, 53);
         write16(r, 22, read16(req, ip));
         write16(r, 24, 8 + dns.length);
         System.arraycopy(dns, 0, r, 28, dns.length);
         return r;
     }
- 
+
     private static int read16(byte[] b, int i) {
         return ((b[i] & 0xFF) << 8) | (b[i + 1] & 0xFF);
     }
- 
+
     private static void write16(byte[] b, int i, int v) {
         b[i] = (byte) (v >> 8);
         b[i + 1] = (byte) v;
     }
 }
- 
