@@ -1,0 +1,203 @@
+package com.example.adblock;
+ 
+import android.content.Intent;
+import android.net.VpnService;
+import android.os.ParcelFileDescriptor;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+ 
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.util.concurrent.*;
+ 
+public class AdVpnService extends VpnService {
+ 
+    private static final String FAKE_DNS = "10.111.0.1";
+    private static final String REAL_DNS = "1.1.1.1";
+ 
+    private final Set<String> blocked = new HashSet<>();
+    private volatile boolean running;
+    private Thread worker;
+ 
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && "STOP".equals(intent.getAction())) {
+            running = false;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!running) {
+            running = true;
+            worker = new Thread(this::runVpn);
+            worker.start();
+        }
+        return START_STICKY;
+    }
+ 
+    @Override
+    public void onDestroy() {
+        running = false;
+        super.onDestroy();
+    }
+ 
+    @Override
+    public void onRevoke() {
+        running = false;
+        stopSelf();
+    }
+ 
+    private void loadList() throws IOException {
+        if (!blocked.isEmpty()) return;
+        try (BufferedReader in = new BufferedReader(
+                new InputStreamReader(getAssets().open("hosts.txt")))) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 2 && parts[0].equals("0.0.0.0")) {
+                    blocked.add(parts[1].toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+    }
+ 
+    private void runVpn() {
+        ExecutorService pool = Executors.newFixedThreadPool(16);
+        try {
+            loadList();
+            Builder builder = new Builder()
+                    .setSession("AdBlock")
+                    .addAddress("10.111.0.2", 32)
+                    .addDnsServer(FAKE_DNS)
+                    .addRoute(FAKE_DNS, 32)          // بس طلبات DNS تمر بالتطبيق
+                    .allowFamily(OsConstants.AF_INET6);
+ 
+            try (ParcelFileDescriptor tun = builder.establish()) {
+                if (tun == null) return;
+                FileInputStream in = new FileInputStream(tun.getFileDescriptor());
+                FileOutputStream out = new FileOutputStream(tun.getFileDescriptor());
+                byte[] buffer = new byte[32767];
+ 
+                StructPollfd fd = new StructPollfd();
+                fd.fd = tun.getFileDescriptor();
+                fd.events = (short) OsConstants.POLLIN;
+ 
+                while (running) {
+                    if (Os.poll(new StructPollfd[]{fd}, 500) <= 0) continue;
+                    int length = in.read(buffer);
+                    if (length > 0) {
+                        byte[] packet = Arrays.copyOf(buffer, length);
+                        pool.execute(() -> handle(packet, out));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.e("AdBlock", "VPN error", e);
+        } finally {
+            running = false;
+            pool.shutdownNow();
+            stopSelf();
+        }
+    }
+ 
+    private void handle(byte[] p, FileOutputStream out) {
+        try {
+            if (p.length < 28 || (p[0] >> 4) != 4 || p[9] != 17) return;   // IPv4 + UDP
+            int ip = (p[0] & 0x0F) * 4;
+            if (read16(p, ip + 2) != 53) return;
+ 
+            byte[] query = Arrays.copyOfRange(p, ip + 8, p.length);
+            if (query.length < 12) return;
+ 
+            // قراءة اسم الموقع من الطلب
+            StringBuilder name = new StringBuilder();
+            int pos = 12;
+            while (pos < query.length && query[pos] != 0) {
+                int len = query[pos] & 0xFF;
+                if (pos + 1 + len > query.length) return;
+                if (name.length() > 0) name.append('.');
+                name.append(new String(query, pos + 1, len, "US-ASCII"));
+                pos += len + 1;
+            }
+            int end = pos + 5;   // صفر النهاية + النوع + الصنف
+            if (end > query.length) return;
+ 
+            byte[] answer = isBlocked(name.toString().toLowerCase(Locale.ROOT))
+                    ? notFound(query, end)
+                    : forward(query);
+ 
+            byte[] reply = wrap(p, ip, answer);
+            synchronized (out) {
+                out.write(reply);
+            }
+        } catch (Exception ignored) {
+            // إذا فشل طلب، التطبيق صاحب الطلب يعيد المحاولة
+        }
+    }
+ 
+    private boolean isBlocked(String host) {
+        while (true) {
+            if (blocked.contains(host)) return true;
+            int dot = host.indexOf('.');
+            if (dot < 0) return false;
+            host = host.substring(dot + 1);
+        }
+    }
+ 
+    private byte[] notFound(byte[] query, int end) {
+        byte[] r = Arrays.copyOf(query, end);
+        r[2] = (byte) 0x81;
+        r[3] = (byte) 0x83;                       // NXDOMAIN
+        write16(r, 4, 1);
+        write16(r, 6, 0);
+        write16(r, 8, 0);
+        write16(r, 10, 0);
+        return r;
+    }
+ 
+    private byte[] forward(byte[] query) throws IOException {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            protect(socket);                      // حتى ما يرجع الطلب للـ VPN
+            socket.setSoTimeout(5000);
+            socket.send(new DatagramPacket(query, query.length,
+                    InetAddress.getByName(REAL_DNS), 53));
+            byte[] buffer = new byte[4096];
+            DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+            socket.receive(response);
+            return Arrays.copyOf(buffer, response.getLength());
+        }
+    }
+ 
+    // تغليف الرد بترويسة IP و UDP
+    private byte[] wrap(byte[] req, int ip, byte[] dns) {
+        byte[] r = new byte[28 + dns.length];
+        r[0] = 0x45;
+        write16(r, 2, r.length);
+        r[8] = 64;
+        r[9] = 17;
+        System.arraycopy(req, 16, r, 12, 4);      // تبديل المصدر والهدف
+        System.arraycopy(req, 12, r, 16, 4);
+ 
+        int sum = 0;
+        for (int i = 0; i < 20; i += 2) sum += read16(r, i);
+        while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        write16(r, 10, ~sum);
+ 
+        write16(r, 20, 53);
+        write16(r, 22, read16(req, ip));
+        write16(r, 24, 8 + dns.length);
+        System.arraycopy(dns, 0, r, 28, dns.length);
+        return r;
+    }
+ 
+    private static int read16(byte[] b, int i) {
+        return ((b[i] & 0xFF) << 8) | (b[i + 1] & 0xFF);
+    }
+ 
+    private static void write16(byte[] b, int i, int v) {
+        b[i] = (byte) (v >> 8);
+        b[i + 1] = (byte) v;
+    }
+}
+ 
