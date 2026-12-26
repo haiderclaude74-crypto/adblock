@@ -1,6 +1,10 @@
 package com.example.adblock;
 
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
@@ -16,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class AdVpnService extends VpnService {
 
     private static final String FAKE_DNS = "10.111.0.1";
-    private static final String REAL_DNS = "1.1.1.1";
+    private static final String[] PUBLIC_DNS = {"8.8.8.8", "1.1.1.1"};
 
     // حالة الحماية وعدد المحجوبات، تقراها الواجهة
     static volatile boolean active;
@@ -68,7 +72,7 @@ public class AdVpnService extends VpnService {
     }
 
     private void runVpn() {
-        ExecutorService pool = Executors.newFixedThreadPool(16);
+        ExecutorService pool = Executors.newCachedThreadPool();
         try {
             loadList();
             Builder builder = new Builder()
@@ -77,6 +81,13 @@ public class AdVpnService extends VpnService {
                     .addDnsServer(FAKE_DNS)
                     .addRoute(FAKE_DNS, 32)          // بس طلبات DNS تمر بالتطبيق
                     .allowFamily(OsConstants.AF_INET6);
+
+            // يوتيوب إعلاناته ما تنحجب بهاي الطريقة، فنخليه خارج الـ VPN
+            try {
+                builder.addDisallowedApplication("com.google.android.youtube");
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
 
             try (ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null) return;
@@ -167,15 +178,40 @@ public class AdVpnService extends VpnService {
         return r;
     }
 
+    // DNS مال شبكتك الحالية، ووياه سيرفرات عامة احتياط
+    private List<InetAddress> servers() throws IOException {
+        List<InetAddress> list = new ArrayList<>();
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        for (Network network : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            LinkProperties link = cm.getLinkProperties(network);
+            if (caps == null || link == null
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+            list.addAll(link.getDnsServers());
+        }
+        for (String ip : PUBLIC_DNS) list.add(InetAddress.getByName(ip));
+        return list;
+    }
+
+    // نسأل كل السيرفرات سوه وناخذ أسرع جواب
     private byte[] forward(byte[] query) throws IOException {
         try (DatagramSocket socket = new DatagramSocket()) {
             protect(socket);                      // حتى ما يرجع الطلب للـ VPN
             socket.setSoTimeout(5000);
-            socket.send(new DatagramPacket(query, query.length,
-                    InetAddress.getByName(REAL_DNS), 53));
+            for (InetAddress server : servers()) {
+                try {
+                    socket.send(new DatagramPacket(query, query.length, server, 53));
+                } catch (IOException ignored) {
+                    // هذا السيرفر ما يوصل، نجرب اللي بعده
+                }
+            }
             byte[] buffer = new byte[4096];
             DatagramPacket response = new DatagramPacket(buffer, buffer.length);
-            socket.receive(response);
+            do {
+                socket.receive(response);
+            } while (response.getLength() < 12
+                    || buffer[0] != query[0] || buffer[1] != query[1]);
             return Arrays.copyOf(buffer, response.getLength());
         }
     }
