@@ -112,6 +112,11 @@ public class MainActivity extends Activity {
 
         setContentView(root);
 
+        // أندرويد 13 وفوق يحتاج إذن الإشعارات
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+        }
+
         if (state == null) new Thread(this::checkUpdate).start();
     }
 
@@ -135,7 +140,7 @@ public class MainActivity extends Activity {
         // أول مرة يطلب الأندرويد موافقتك على الـ VPN
         Intent ask = VpnService.prepare(this);
         if (ask != null) startActivityForResult(ask, 1);
-        else startService(new Intent(this, AdVpnService.class));
+        else startForegroundService(new Intent(this, AdVpnService.class));
     }
 
     private int dp(int value) {
@@ -311,7 +316,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         if (request == 1 && result == RESULT_OK) {
-            startService(new Intent(this, AdVpnService.class));
+            startForegroundService(new Intent(this, AdVpnService.class));
         }
     }
 }
