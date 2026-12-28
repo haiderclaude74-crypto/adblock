@@ -26,6 +26,12 @@ jobs:
         run: |
           mkdir -p app/src/main/assets
           curl -fL -o app/src/main/assets/hosts.txt https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+          # قائمة ثانية أكبر (HaGeZi Pro) نحولها لنفس الصيغة ونضيفها
+          curl -fL -o hagezi.txt https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/dnsmasq/pro.txt
+          echo >> app/src/main/assets/hosts.txt
+          sed -nE 's#^(local|address|server)=/([^/]+)/.*#0.0.0.0 \2#p' hagezi.txt >> app/src/main/assets/hosts.txt
+          # إذا القائمة الثانية طلعت فارغة، يوقف البناء
+          test "$(grep -cE '^(local|address|server)=/' hagezi.txt)" -gt 10000
 
       - name: Restore signing key
         env:
