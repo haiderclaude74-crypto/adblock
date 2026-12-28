@@ -1,6 +1,13 @@
 package com.example.adblock;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.service.quicksettings.TileService;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -34,9 +41,12 @@ public class AdVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && "STOP".equals(intent.getAction())) {
             running = false;
+            setActive(false);
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
+        showNotification();
         if (!running) {
             running = true;
             worker = new Thread(this::runVpn);
@@ -45,8 +55,42 @@ public class AdVpnService extends VpnService {
         return START_STICKY;
     }
 
+    private void setActive(boolean on) {
+        active = on;
+        TileService.requestListeningState(this, new ComponentName(this, AdTileService.class));
+    }
+
+    // إشعار ثابت بيه زر إطفاء
+    private void showNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(
+                "vpn", "حالة الحماية", NotificationManager.IMPORTANCE_LOW));
+
+        PendingIntent open = PendingIntent.getActivity(this, 1,
+                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getService(this, 2,
+                new Intent(this, AdVpnService.class).setAction("STOP"),
+                PendingIntent.FLAG_IMMUTABLE);
+
+        Notification n = new Notification.Builder(this, "vpn")
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle("AdBlock شغال")
+                .setContentText("الحماية من الإعلانات مفعلة")
+                .setContentIntent(open)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "إطفاء", stop).build())
+                .build();
+
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED);
+        } else {
+            startForeground(1, n);
+        }
+    }
+
     @Override
     public void onDestroy() {
+        setActive(false);
         running = false;
         super.onDestroy();
     }
@@ -91,7 +135,7 @@ public class AdVpnService extends VpnService {
 
             try (ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null) return;
-                active = true;
+                setActive(true);
                 FileInputStream in = new FileInputStream(tun.getFileDescriptor());
                 FileOutputStream out = new FileOutputStream(tun.getFileDescriptor());
                 byte[] buffer = new byte[32767];
@@ -100,7 +144,7 @@ public class AdVpnService extends VpnService {
                 fd.fd = tun.getFileDescriptor();
                 fd.events = (short) OsConstants.POLLIN;
 
-                while (running) {
+                while (running && Thread.currentThread() == worker) {
                     if (Os.poll(new StructPollfd[]{fd}, 500) <= 0) continue;
                     int length = in.read(buffer);
                     if (length > 0) {
@@ -112,10 +156,14 @@ public class AdVpnService extends VpnService {
         } catch (Exception e) {
             android.util.Log.e("AdBlock", "VPN error", e);
         } finally {
-            running = false;
-            active = false;
             pool.shutdownNow();
-            stopSelf();
+            // إذا تشغلت من جديد بهالأثناء، لا نطفي الجديدة
+            if (Thread.currentThread() == worker) {
+                running = false;
+                setActive(false);
+                stopForeground(true);
+                stopSelf();
+            }
         }
     }
 
